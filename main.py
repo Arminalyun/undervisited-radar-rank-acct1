@@ -10,8 +10,12 @@ command-line arguments.
 Method (see STRATEGY.md): a linear score over spike-robust median features
 (median of the last 5 days, growth of that median, level vs. the visits still
 needed to reach 100k, session length, minus an explicit spike penalty), plus
-week-type detection from the platform drift of established games, which sets
-the list length: empty for a no-breakout week, 10 for a viral week, 3 else.
+two shape terms on the last day against the recent median level: a fade
+penalty (a last day far below the median means the spike already spent
+itself) and a capped rise bonus (a last day well above the median means late
+acceleration). Week-type detection from the platform drift of established
+games sets the list length: empty for a no-breakout week, 10 for a viral
+week, 3 else.
 
 Standard library only. Deterministic: ties break by game id. No network.
 """
@@ -22,9 +26,16 @@ import os
 import sys
 
 W_GROWTH = 1.5
-W_LEVEL = 2.0
+W_LEVEL = 2.5
 W_SESSION = 0.25
 W_SPIKE = 1.0
+# Fade / rise terms (V2): the last day against the recent median level.
+# A spike's decay tail inflates the 5-day median while the last day has
+# already collapsed; a game still accelerating sits above its median.
+W_FADE = 2.0
+W_RISE = 1.0
+FADE_THR = 0.9
+RISE_THR = 1.1
 
 NONE_EST_MED = 0.84
 NONE_PLAT = 1.08
@@ -70,10 +81,19 @@ def game_features(game):
     jump = last3_max / max(1.0, base_med)
     spike_pen = max(0.0, math.log(jump) - math.log(3.0)) if jump > 3.0 else 0.0
     npts = sum(1 for d in daily if d > 0)
+    # Fade: the last day against the median of the nonzero days in the
+    # last five. A spike's decay tail inflates r5 while the last day has
+    # already fallen back (fade 0.3-0.6); a sustained grower sits at or
+    # above its recent level (fade ~1.0-2.0). For 1-2 day games the median
+    # of the active days is the day itself, so fade is neutral (1.0).
+    last5_nonzero = [d for d in last5 if d > 0]
+    r5_nz = median(last5_nonzero) if last5_nonzero else 0.0
+    fade = (daily[-1] / r5_nz) if r5_nz > 0 else 1.0
     return {
         "r5": r5,
         "growth": growth,
         "spike_pen": spike_pen,
+        "fade": fade,
         "npts": npts,
         "visits": game.get("visits", 0),
         "favshare": game.get("favorites", 0) / max(1, game.get("visits", 1)),
@@ -92,8 +112,19 @@ def game_score(feat):
     level = math.log1p(feat["r5"] / max(1.0, need_day))
     level = min(level, 2.0)
     session = clip((feat["session"] - 13.0) / 8.0, -1.0, 1.5)
-    return (W_GROWTH * growth + W_LEVEL * level
-            + W_SESSION * session - W_SPIKE * pen)
+    score = (W_GROWTH * growth + W_LEVEL * level
+             + W_SESSION * session - W_SPIKE * pen)
+    # Fade: a game whose last day has already fallen well below its
+    # recent median is a spent spike, not a grower (practice: fade < 0.9
+    # holds ~0 breakouts in 600+ games). Rise: a last day well above the
+    # recent median is late acceleration; the bonus is capped so a tiny
+    # baseline cannot explode the score.
+    fade = feat["fade"]
+    if fade < FADE_THR:
+        score -= W_FADE * math.log(FADE_THR / fade)
+    elif fade > RISE_THR:
+        score += W_RISE * min(math.log(fade / RISE_THR), 1.0)
+    return score
 
 
 def week_type(games):
